@@ -1,0 +1,119 @@
+# Metadaten des Plugins
+plugin:
+    type: gateway
+    description:
+        de: 'Schaltet WLED-Presets anhand von Szenen-Items (z. B. KNX-Szenen). Das Webinterface zeigt alle WLED-Geräte und die Zuordnung von Items, Szenen und Presets.'
+        en: 'Switches WLED presets based on scene items (e.g. KNX scenes). The web interface lists all WLED devices and the assignment of items, scenes and presets.'
+    maintainer: Marc
+    tester: Marc
+    state: develop
+    keywords: wled led preset scene szene knx
+    version: 1.0.0
+    sh_minversion: 1.9.3
+    py_minversion: 3.8
+    multi_instance: false
+    restartable: true
+    classname: WledPresets
+
+parameters:
+    devices:
+        type: dict
+        default: {}
+        description:
+            de: 'Fest konfigurierte WLED-Geräte als Zuordnung Name: IP-Adresse, z. B. {vitrine: 192.168.178.123}. Zusätzlich können im Webinterface Geräte gefunden und benannt werden, diese werden in der Datei var/wled_presets/devices.json gespeichert. Die Namen werden in den Item-Attributen verwendet.'
+            en: 'Fixed WLED devices as mapping name: IP address, e.g. {vitrine: 192.168.178.123}. Devices can also be found and named in the web interface, they are stored in the file var/wled_presets/devices.json. The names are used in the item attributes.'
+
+    start_delay:
+        type: int
+        default: 5
+        description:
+            de: 'Wartezeit in Sekunden, die nur gilt, wenn ein WLED beim ersten Versuch nicht antwortet (es fährt nach dem Einschalten der Steckdose gerade hoch). Antwortet das Gerät sofort, wird das Preset ohne Wartezeit gesetzt. Beim Ausschalten wird nie gewartet.'
+            en: 'Delay in seconds that only applies if a WLED does not respond to the first attempt (it is booting after the socket was switched on). If the device responds immediately, the preset is set without delay. No delay when switching off.'
+
+    send_delay:
+        type: float
+        default: 0.5
+        description:
+            de: 'Kurze Wartezeit in Sekunden vor dem ersten Senden eines Presets an ein Gerät, auch wenn es sofort antwortet. Ein gerade gestartetes WLED kann so zuerst sein eigenes Start-Preset anwenden, bevor das gewünschte Preset kommt. 0 schaltet die Wartezeit ab. Beim Ausschalten wird nie gewartet.'
+            en: 'Short delay in seconds before a preset is sent to a device for the first time, even if it responds immediately. A WLED that has just started can apply its own boot preset first, before the requested preset arrives. 0 disables the delay. No delay when switching off.'
+
+    verify_delay:
+        type: float
+        default: 1.0
+        description:
+            de: 'Wartezeit in Sekunden nach dem Senden eines Presets, danach wird der Zustand des WLED abgefragt. Zeigt das Gerät ein anderes Preset (z. B. sein Start-Preset), wird das Preset erneut gesendet. 0 schaltet die Prüfung ab.'
+            en: 'Delay in seconds after sending a preset, after which the state of the WLED is queried. If the device shows a different preset (e.g. its boot preset), the preset is sent again. 0 disables the check.'
+
+    verify_retries:
+        type: int
+        default: 3
+        description:
+            de: 'Wie oft das Preset höchstens erneut gesendet wird, wenn die Prüfung ein anderes Preset zeigt.'
+            en: 'Maximum number of times the preset is sent again if the check shows a different preset.'
+
+    retries:
+        type: int
+        default: 10
+        description:
+            de: 'Maximale Anzahl Versuche pro Gerät, wenn das WLED nicht antwortet.'
+            en: 'Maximum number of attempts per device if WLED does not respond.'
+
+    retry_pause:
+        type: float
+        default: 2.0
+        description:
+            de: 'Pause in Sekunden zwischen zwei Versuchen.'
+            en: 'Pause in seconds between two attempts.'
+
+    timeout:
+        type: float
+        default: 2.0
+        description:
+            de: 'Timeout in Sekunden für einen HTTP-Aufruf beim Setzen eines Presets.'
+            en: 'Timeout in seconds for an HTTP call when setting a preset.'
+
+    status_timeout:
+        type: float
+        default: 1.5
+        description:
+            de: 'Timeout in Sekunden für die Statusabfrage im Webinterface.'
+            en: 'Timeout in seconds for the status query in the web interface.'
+
+    scan_network:
+        type: str
+        default: ''
+        description:
+            de: 'Netzwerk für die Gerätesuche im Webinterface in CIDR-Schreibweise, z. B. 192.168.178.0/24. Leer: automatisch das /24-Netz der Schnittstelle von SmartHomeNG. Maximal 1024 Adressen.'
+            en: 'Network for the device search in the web interface in CIDR notation, e.g. 192.168.178.0/24. Empty: the /24 network of the SmartHomeNG interface is used. At most 1024 addresses.'
+
+    scan_timeout:
+        type: float
+        default: 0.7
+        description:
+            de: 'Timeout in Sekunden pro Adresse bei der Gerätesuche.'
+            en: 'Timeout in seconds per address during the device search.'
+
+item_attributes:
+    wled_scene_item:
+        type: bool
+        description:
+            de: 'Markiert das Item als Szenen-Item. Die Zuordnungen von Szenen zu Presets werden dann im Webinterface des Plugins angelegt und geändert.'
+            en: 'Marks the item as a scene item even without wled_scenes. The assignments can then be created and changed in the web interface.'
+
+    wled_scenes:
+        type: str
+        description:
+            de: 'Optionale Vorgabe der Zuordnung als Text (JSON), z. B. ''{"5": {"vitrine": 5, "tv": "aus"}}'' (Szenennummer -> {Gerätename: Preset}). Preset ist eine Nummer oder "aus". Verschachteltes YAML ist hier nicht möglich, da SmartHomeNG es als Unter-Items liest. Einfacher ist wled_scene_item und die Zuordnung im Webinterface. Änderungen im Webinterface haben Vorrang vor diesem Wert.'
+            en: 'Optional default assignment as text (JSON), e.g. ''{"5": {"vitrine": 5, "tv": "aus"}}'' (scene number -> {device name: preset}). Preset is a number or "aus" (off). Nested YAML is not possible here because SmartHomeNG reads it as child items. Simpler: use wled_scene_item and the web interface. Changes made in the web interface take precedence over this value.'
+
+    wled_scene_offset:
+        type: num
+        description:
+            de: 'Wird zum Item-Wert addiert, um die Szenennummer zu erhalten. Für KNX DPT 17 (Zählung ab 0) ist der Wert 1. Standard: 0.'
+            en: 'Added to the item value to get the scene number. For KNX DPT 17 (counting from 0) use 1. Default: 0.'
+
+item_structs: NONE
+
+logic_parameters: NONE
+
+plugin_functions: NONE

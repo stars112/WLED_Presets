@@ -1,0 +1,721 @@
+{% extends "base_plugin.html" %}
+
+{% set logo_frame = false %}
+
+{% block pluginstyles %}
+<style>
+  .wled-badge-on   { background-color: #28a745; color: #fff; }
+  .wled-badge-off  { background-color: #6c757d; color: #fff; }
+  .wled-badge-down { background-color: #dc3545; color: #fff; }
+  .wled-cell-active { background-color: rgba(40, 167, 69, 0.18); font-weight: 600; }
+  .wled-preset-name { display: block; font-size: 0.8rem; opacity: 0.75; font-weight: 400; }
+  .wled-item-title { font-family: monospace; }
+  .wled-muted { opacity: 0.5; }
+  table.wled-matrix td, table.wled-matrix th { vertical-align: middle; }
+  .wled-editor { border: 1px solid rgba(128,128,128,0.4); border-radius: 4px; padding: 0.75rem; margin-top: 0.5rem; }
+  .wled-editor input.form-control { min-width: 5.5rem; }
+</style>
+{% endblock pluginstyles %}
+
+{% block pluginscripts %}
+<script>
+  var POLL_MS = 5000;
+
+  function presetLabel(devices, device, preset) {
+    var dev = devices[device];
+    if (!dev || !dev.online) { return ''; }
+    return (dev.presets && dev.presets[String(preset)]) || '';
+  }
+
+  function updateDevices(devices) {
+    $('tr.wled-device-row').each(function () {
+      var row = $(this);
+      var dev = devices[row.data('device')];
+      if (!dev) { return; }
+
+      var badge = row.find('.wled-online');
+      badge.removeClass('wled-badge-on wled-badge-off wled-badge-down');
+      if (dev.online) {
+        badge.addClass('wled-badge-on').text('online');
+      } else {
+        badge.addClass('wled-badge-down').text('offline');
+      }
+
+      var power = row.find('.wled-power');
+      power.removeClass('wled-badge-on wled-badge-off');
+      if (!dev.online || dev.on === null) {
+        power.addClass('wled-badge-off').text('–');
+      } else if (dev.on) {
+        power.addClass('wled-badge-on').text('an');
+      } else {
+        power.addClass('wled-badge-off').text('aus');
+      }
+
+      var presetText = '–';
+      if (dev.online) {
+        if (dev.pl !== null && dev.pl !== undefined && dev.pl >= 0) {
+          presetText = 'Playlist ' + dev.pl + (presetLabel(devices, dev.name, dev.pl) ? ' (' + presetLabel(devices, dev.name, dev.pl) + ')' : '');
+          if (dev.ps !== null && dev.ps >= 0) { presetText += ', spielt Preset ' + dev.ps; }
+        } else if (dev.ps !== null && dev.ps !== undefined && dev.ps >= 0) {
+          var n = presetLabel(devices, dev.name, dev.ps);
+          presetText = 'Preset ' + dev.ps + (n ? ' (' + n + ')' : '');
+        } else {
+          presetText = 'kein Preset aktiv';
+        }
+      }
+      row.find('.wled-active').text(presetText);
+      row.find('.wled-devname').text(dev.online ? dev.dev_name : '');
+      row.find('.wled-version').text(dev.online ? dev.version : '');
+    });
+  }
+
+  function updateMatrix(devices) {
+    $('td.wled-cell').each(function () {
+      var cell = $(this);
+      var device = cell.data('device');
+      var preset = cell.data('preset');
+      var dev = devices[device];
+      var nameEl = cell.find('.wled-preset-name');
+      if (preset === 'aus' || preset === undefined || preset === '') { return; }
+
+      nameEl.text(presetLabel(devices, device, preset));
+
+      var active = dev && dev.online && dev.on && (dev.ps === Number(preset) || dev.pl === Number(preset));
+      cell.toggleClass('wled-cell-active', !!active);
+    });
+  }
+
+  function updateItems(items) {
+    $('.wled-item-info').each(function () {
+      var el = $(this);
+      var info = items[el.data('path')];
+      if (!info) { return; }
+      var text = 'Wert: ' + info.value;
+      if (info.last_scene !== null && info.last_scene !== undefined) {
+        text += ' · zuletzt Szene ' + info.last_scene + ' (' + info.last_time + ')';
+      } else {
+        text += ' · seit Start nicht ausgelöst';
+      }
+      el.text(text);
+    });
+  }
+
+  // Basisadresse des Webinterfaces, immer mit Schrägstrich am Ende
+  var BASE = location.pathname.replace(/[^\/]*$/, '');
+  var pollWarned = false;
+
+  // Eigene Hilfsfunktionen: jQuery 4 hat $.trim u. a. entfernt, daher nur Browser-Funktionen verwenden
+  function trimText(v) { return String(v === undefined || v === null ? '' : v).trim(); }
+  function isEmpty(o) { return Object.keys(o).length === 0; }
+
+  // ---- Meldungen: direkt im Seitenbereich bzw. am Editor, nie in einem festen Overlay ----
+  function notify(text, kind, area) {
+    var host = (area && area.length) ? area : $('.tab-pane.active .wled-msg-area').first();
+    if (!host.length) { host = $('.wled-msg-area').first(); }
+    var el = $('<div class="alert wled-msg-item py-2 mb-2">').addClass('alert-' + (kind || 'info')).text(text);
+    el.append($('<button type="button" class="close ml-2" aria-label="Schließen">').html('&times;').on('click', function () { el.remove(); }));
+    host.append(el);
+    try { el[0].scrollIntoView({ block: 'nearest' }); } catch (e) { /* ältere Browser */ }
+    if (kind !== 'danger') { setTimeout(function () { el.remove(); }, 6000); }
+  }
+
+  // Jeder JavaScript-Fehler der Seite wird angezeigt, statt still zu bleiben
+  window.addEventListener('error', function (e) {
+    if (e.filename && /\.js(\?|$)/.test(e.filename)) { return; }   // Skripte anderer Teile der Oberfläche
+    try { notify('JavaScript-Fehler: ' + e.message + ' (Zeile ' + e.lineno + ')', 'danger'); } catch (x) { /* nichts mehr zu tun */ }
+  });
+
+  // ---- Anfragen ohne jQuery-Ajax (in der eingebundenen jQuery-Version kann das Modul fehlen) ----
+  function encodeForm(data) {
+    return Object.keys(data || {}).map(function (k) {
+      return encodeURIComponent(k) + '=' + encodeURIComponent(data[k]);
+    }).join('&');
+  }
+
+  function request(method, name, data, done) {
+    var xhr = new XMLHttpRequest();
+    var finished = false;
+    function finish(err, res) { if (!finished) { finished = true; done(err, res); } }
+    xhr.open(method, BASE + name, true);
+    if (method === 'POST') { xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded'); }
+    xhr.timeout = 60000;
+    xhr.onload = function () {
+      var res = null;
+      try { res = JSON.parse(xhr.responseText); } catch (e) { res = null; }
+      if (xhr.status >= 200 && xhr.status < 300 && res !== null) {
+        finish(null, res);
+      } else {
+        if (window.console) { console.error(name, xhr.status, xhr.responseText); }
+        finish({ status: xhr.status, statusText: xhr.statusText || 'Fehler', body: res }, null);
+      }
+    };
+    xhr.onerror = function () { finish({ status: 0, statusText: 'keine Verbindung' }, null); };
+    xhr.ontimeout = function () { finish({ status: 0, statusText: 'Zeitüberschreitung' }, null); };
+    xhr.send(method === 'POST' ? encodeForm(data) : null);
+  }
+
+  // POST an das Plugin. Jede Antwort, auch jeder Fehler, wird angezeigt. onDone läuft immer.
+  function api(name, data, onOk, area, onDone) {
+    request('POST', name, data, function (err, res) {
+      try {
+        if (err) {
+          var msg = err.body && err.body.message ? err.body.message
+            : 'Anfrage ' + name + ' fehlgeschlagen (HTTP ' + err.status + ' ' + err.statusText + '). Details stehen im SmartHomeNG-Log.';
+          notify(msg, 'danger', area);
+        } else if (res.ok) {
+          onOk(res);
+        } else {
+          notify(res.message || 'Fehlgeschlagen', 'danger', area);
+        }
+      } finally {
+        if (onDone) { onDone(); }
+      }
+    });
+  }
+
+  // Zweistufige Bestätigung im Knopf selbst, statt eines Browser-Dialogs
+  function confirmClick(btn, label, action) {
+    var b = $(btn);
+    if (b.data('armed')) {
+      clearTimeout(b.data('timer'));
+      b.data('armed', false).text(b.data('orig'));
+      action();
+      return;
+    }
+    b.data('orig', b.text()).data('armed', true).text(label);
+    b.data('timer', setTimeout(function () { b.data('armed', false).text(b.data('orig')); }, 4000));
+  }
+
+  // ---- Tab nach dem Neuladen wiederherstellen, unabhängig von Bootstrap-Version und Attributnamen ----
+  function paneIndex(area) {
+    var panes = $('.tab-pane');
+    if (!panes.length) { return -1; }
+    var pane = (area && area.length) ? area.closest('.tab-pane') : $();
+    if (!pane.length) { pane = panes.filter('.active').first(); }
+    return pane.length ? panes.index(pane) : -1;
+  }
+
+  function showPane(idx) {
+    var panes = $('.tab-pane');
+    if (idx < 0 || idx >= panes.length) { return; }
+    var pane = panes.eq(idx);
+    if (pane.hasClass('active')) { return; }
+    var id = pane.attr('id');
+    var link = $();
+    if (id) { link = $('a[href="#' + id + '"], [data-target="#' + id + '"], [data-bs-target="#' + id + '"]').first(); }
+    if (!link.length && pane.attr('aria-labelledby')) { link = $('#' + pane.attr('aria-labelledby')); }
+    // echter Klick: löst bei Bootstrap 4 und 5 den normalen Tabwechsel aus (jQuery.trigger würde bei Links nicht klicken)
+    if (link.length) { try { link[0].click(); } catch (e) { /* Fallback unten */ } }
+    if (!pane.hasClass('active')) {
+      // Sicherheitsnetz, falls das Bootstrap-Skript noch nicht bereit ist
+      panes.removeClass('active show');
+      pane.addClass('active show');
+      if (link.length) {
+        link.closest('.nav, ul').find('.nav-link, a').removeClass('active');
+        link.addClass('active');
+      }
+    }
+  }
+
+  var wantedPane = -1;
+  try {
+    var storedPane = sessionStorage.getItem('wledPane');
+    sessionStorage.removeItem('wledPane');
+    if (storedPane !== null) { wantedPane = Number(storedPane); }
+  } catch (e) { /* ohne Speicher bleibt es beim ersten Tab */ }
+
+  function restoreTab() {
+    showPane(wantedPane);
+    $(window).on('load', function () { showPane(wantedPane); });
+    setTimeout(function () { showPane(wantedPane); }, 300);
+  }
+
+  function reloadSoon(res, text, area) {
+    var warn = /nicht schreibbar|Achtung/.test((res && res.message) || '');
+    notify(warn ? res.message : (text || (res && res.message) || 'Gespeichert'), warn ? 'warning' : 'success', area);
+    try { sessionStorage.setItem('wledPane', String(paneIndex(area))); } catch (e) { /* egal */ }
+    setTimeout(function () { location.reload(); }, warn ? 3500 : 900);
+  }
+
+  function poll() {
+    request('GET', 'get_status', null, function (err, data) {
+      if (err) {
+        if (!pollWarned) {
+          pollWarned = true;
+          notify('Der Status konnte nicht abgerufen werden (HTTP ' + err.status + '). Die Anzeige wird nicht aktualisiert.', 'warning');
+        }
+      } else {
+        updateDevices(data.devices || {});
+        updateMatrix(data.devices || {});
+        updateItems(data.items || {});
+      }
+      setTimeout(poll, POLL_MS);
+    });
+  }
+
+  function testScene(btn) {
+    var b = $(btn);
+    confirmClick(btn, 'Wirklich?', function () {
+      b.prop('disabled', true);
+      api('test_scene', { item: b.data('path'), scene: b.data('scene') }, function (res) {
+        notify(res.message + ' (Szene ' + b.data('scene') + ')', 'success');
+      }, null, function () { setTimeout(function () { b.prop('disabled', false); }, 1500); });
+    });
+  }
+
+  function renderScan(found) {
+    var tbody = $('#wled-scan-table tbody').empty();
+    found.forEach(function (f) {
+      var tr = $('<tr>');
+      tr.append($('<td class="py-1">').append($('<a target="_blank" rel="noopener">').attr('href', 'http://' + f.ip + '/').text(f.ip)));
+      tr.append($('<td class="py-1">').text(f.wled_name));
+      tr.append($('<td class="py-1">').text(f.version));
+      tr.append($('<td class="py-1">').text(f.mac));
+      if (f.known_as) {
+        tr.append($('<td class="py-1" colspan="2">').append($('<span class="badge badge-secondary">').text('bereits eingetragen als ' + f.known_as)));
+      } else {
+        var input = $('<input type="text" class="form-control form-control-sm" maxlength="32" style="min-width:10rem">').val(f.suggestion);
+        var btn = $('<button type="button" class="btn btn-sm btn-success">').text('Hinzufügen').on('click', function () {
+          btn.prop('disabled', true);
+          var saved = false;
+          api('add_device', { name: input.val(), ip: f.ip }, function (res) { saved = true; reloadSoon(res, 'Gerät hinzugefügt'); }, null,
+            function () { if (!saved) { btn.prop('disabled', false); } });
+        });
+        tr.append($('<td class="py-1">').append(input));
+        tr.append($('<td class="py-1 text-right">').append(btn));
+      }
+      tbody.append(tr);
+    });
+    $('#wled-scan-table').toggle(found.length > 0);
+  }
+
+  function startScan() {
+    var btn = $('#wled-scan').prop('disabled', true);
+    var info = $('#wled-scan-info').text('Suche läuft …');
+    $('#wled-scan-table').hide();
+    request('POST', 'scan', {}, function (err, res) {
+      btn.prop('disabled', false);
+      if (err) { info.text('Suche fehlgeschlagen (HTTP ' + err.status + ' ' + err.statusText + ')'); return; }
+      if (!res.ok) { info.text(res.message || 'Suche nicht möglich'); return; }
+      info.text(res.found.length + ' WLED-Gerät(e) in ' + res.network + ' gefunden');
+      renderScan(res.found);
+    });
+  }
+
+  function editorRow(devs, scene, mapping) {
+    var tr = $('<tr>');
+    tr.append($('<td class="py-1">').append(
+      $('<input type="number" min="0" step="1" class="form-control form-control-sm wled-ed-scene" placeholder="Nr.">').val(scene)));
+    devs.forEach(function (d) {
+      var v = mapping && mapping[d] !== undefined ? mapping[d] : '';
+      tr.append($('<td class="py-1">').attr('data-col', d).append(
+        $('<input type="text" class="form-control form-control-sm wled-ed-cell" placeholder="–" maxlength="6">').attr('data-device', d).val(v)));
+    });
+    tr.append($('<td class="py-1 text-right">').append(
+      $('<button type="button" class="btn btn-sm btn-outline-danger" title="Szene entfernen">').text('✕').on('click', function () {
+        var box = tr.closest('.wled-editor');
+        tr.remove();
+        applySelection(box);
+      })));
+    return tr;
+  }
+
+  // ---- Geräteauswahl pro Item: Dropdown mit Häkchen, ohne Bootstrap-JavaScript ----
+  function selectedDevices(box) {
+    var sel = [];
+    box.find('.wled-dd-panel input[type=checkbox]').each(function () {
+      if (this.checked) { sel.push($(this).attr('data-device')); }
+    });
+    return sel;
+  }
+
+  function applySelection(box) {
+    if (!box || !box.length) { return; }
+    var sel = selectedDevices(box);
+    box.find('table [data-col]').each(function () {
+      $(this).toggle(sel.indexOf($(this).attr('data-col')) >= 0);
+    });
+    box.find('.wled-dd-toggle').text('Geräte: ' + sel.length + ' von ' + box.find('.wled-dd-panel input[type=checkbox]').length + ' ▾');
+    var dropped = [];
+    box.find('.wled-ed-cell').each(function () {
+      var dev = $(this).attr('data-device');
+      if (sel.indexOf(dev) < 0 && trimText($(this).val()) !== '' && dropped.indexOf(dev) < 0) { dropped.push(dev); }
+    });
+    box.find('.wled-dd-hint').text(dropped.length ? 'Eingetragene Werte für ' + dropped.join(', ') + ' werden beim Speichern entfernt.' : '');
+  }
+
+  function buildDropdown(box, candidates, configured, selected) {
+    var wrap = $('<div class="wled-dd mr-3" style="position:relative;display:inline-block;vertical-align:middle">');
+    var toggle = $('<button type="button" class="btn btn-sm btn-outline-secondary wled-dd-toggle">');
+    var panel = $('<div class="wled-dd-panel" style="display:none;position:absolute;z-index:1000;left:0;top:100%;min-width:15rem;max-height:18rem;overflow:auto;'
+      + 'background:#fff;color:#212529;border:1px solid rgba(0,0,0,.25);border-radius:4px;padding:.5rem;box-shadow:0 4px 10px rgba(0,0,0,.15)">');
+
+    var tools = $('<div class="small" style="margin-bottom:.5rem">');
+    function setAll(on) {
+      panel.find('input[type=checkbox]').each(function () {
+        if (on && configured.indexOf($(this).attr('data-device')) < 0) { return; }   // nicht konfigurierte nie automatisch wählen
+        this.checked = on;
+      });
+      applySelection(box);
+    }
+    tools.append($('<a href="#" class="mr-3">').text('Alle').on('click', function (e) { e.preventDefault(); setAll(true); }));
+    tools.append($('<a href="#">').text('Keine').on('click', function (e) { e.preventDefault(); setAll(false); }));
+    panel.append(tools);
+
+    var labels = [];
+    if (candidates.length > 8) {
+      panel.append($('<input type="text" class="form-control form-control-sm mb-2" placeholder="Suchen …">').on('input', function () {
+        var q = trimText($(this).val()).toLowerCase();
+        labels.forEach(function (l) { l.el.toggle(q === '' || l.name.toLowerCase().indexOf(q) >= 0); });
+      }));
+    }
+    candidates.forEach(function (name) {
+      var cb = $('<input type="checkbox" class="mr-2">').attr('data-device', name).prop('checked', selected.indexOf(name) >= 0)
+        .on('change', function () { applySelection(box); });
+      var label = $('<label style="display:block;cursor:pointer;font-weight:normal;margin:0 0 .25rem 0;text-align:left;white-space:nowrap">').append(cb).append(document.createTextNode(name));
+      if (configured.indexOf(name) < 0) { label.append($('<span class="badge badge-warning ml-1">').text('nicht konfiguriert')); }
+      labels.push({ name: name, el: label });
+      panel.append(label);
+    });
+
+    toggle.on('click', function () { panel.toggle(); });
+    wrap.append(toggle, panel);
+    return wrap;
+  }
+
+  // Bearbeiten-Knopf blau (gefüllt), solange der Editor des Items offen ist
+  function markEdit(path, on) {
+    $('.wled-edit').filter(function () { return $(this).data('path') === path; })
+      .toggleClass('btn-primary', on).toggleClass('btn-outline-primary', !on);
+  }
+
+  function openEditor(path) {
+    var box = $('.wled-editor').filter(function () { return $(this).data('path') === path; });
+    if (box.is(':visible')) { box.hide(); markEdit(path, false); return; }
+    var cfg = box.data('config');
+    var devs = box.data('devices');
+    var configured = box.data('configured') || [];
+    var source = box.data('source');
+    box.empty();
+
+    if (!devs || devs.length === 0 || Number(box.data('device-count')) === 0) {
+      box.append($('<p class="mb-0">').text('Es sind noch keine WLED-Geräte konfiguriert. Zuerst im Tab „WLED-Geräte" Geräte suchen und hinzufügen oder in der plugin.yaml eintragen.'));
+      box.show(); markEdit(path, true);
+      return;
+    }
+
+    var top = $('<div class="mb-1">');
+    top.append($('<span class="mr-2 small" style="vertical-align:middle">').text('Geräte für dieses Item'));
+    top.append(buildDropdown(box, devs, configured, cfg.devices || []));
+    top.append($('<span class="mr-2 small wled-ed-offset-label" style="vertical-align:middle">').text('Offset (wird zum Item-Wert addiert, KNX DPT 17: 1)'));
+    top.append($('<input type="number" step="1" class="form-control form-control-sm wled-ed-offset" style="display:inline-block;width:6rem;vertical-align:middle">').val(cfg.offset));
+    box.append(top);
+    box.append($('<div class="small text-warning mb-2 wled-dd-hint">'));
+
+    var table = $('<table class="table table-sm mb-2">');
+    var head = $('<tr class="shng_heading">').append($('<th>').text('Szene'));
+    devs.forEach(function (d) { head.append($('<th>').attr('data-col', d).text(d)); });
+    head.append($('<th>'));
+    table.append($('<thead>').append(head));
+    var body = $('<tbody>');
+    var nrs = Object.keys(cfg.scenes).sort(function (a, b) { return a - b; });
+    nrs.forEach(function (nr) { body.append(editorRow(devs, nr, cfg.scenes[nr])); });
+    table.append(body);
+    box.append($('<div class="table-responsive">').append(table));
+
+    box.append($('<p class="text-muted small mb-2">').text('Pro Gerät eine Preset-Nummer (ab 1) oder „aus". Leer lassen, wenn die Szene das Gerät nicht ändern soll. Nur angehakte Geräte werden für dieses Item verwendet.'));
+    box.append($('<div class="wled-msg wled-ed-msg">'));    // Rückmeldungen erscheinen direkt über den Knöpfen
+
+    var buttons = $('<div>');
+    buttons.append($('<button type="button" class="btn btn-sm btn-outline-secondary mr-2">').text('Szene hinzufügen')
+      .on('click', function () { body.append(editorRow(devs, '', {})); applySelection(box); }));
+    buttons.append($('<button type="button" class="btn btn-sm btn-success mr-2 wled-ed-save">').text('Speichern')
+      .on('click', function () { saveEditor(path, box); }));
+    buttons.append($('<button type="button" class="btn btn-sm btn-outline-secondary mr-2">').text('Abbrechen')
+      .on('click', function () { box.hide(); markEdit(path, false); }));
+    if (source === 'webif') {
+      buttons.append($('<button type="button" class="btn btn-sm btn-outline-danger wled-ed-reset">').text('Auf Item-Datei zurücksetzen')
+        .on('click', function () {
+          confirmClick(this, 'Wirklich zurücksetzen?', function () {
+            api('reset_item_scenes', { path: path }, function (res) { reloadSoon(res, 'Zurückgesetzt', box.find('.wled-ed-msg')); }, box.find('.wled-ed-msg'));
+          });
+        }));
+    }
+    box.append(buttons);
+    box.show(); markEdit(path, true);
+    applySelection(box);
+  }
+
+  function saveEditor(path, box) {
+    var msg = box.find('.wled-ed-msg');
+    msg.empty();
+    var selected = selectedDevices(box);
+    var scenes = {};
+    var error = null;
+    box.find('tbody tr').each(function () {
+      var row = $(this);
+      var nr = trimText(row.find('.wled-ed-scene').val());
+      var mapping = {};
+      row.find('.wled-ed-cell').each(function () {
+        var dev = $(this).attr('data-device');
+        if (selected.indexOf(dev) < 0) { return; }          // abgewählte Geräte werden nicht gespeichert
+        var v = trimText($(this).val());
+        if (v !== '') { mapping[dev] = v; }
+      });
+      if (nr === '' && isEmpty(mapping)) { return; }
+      if (!/^[0-9]+$/.test(nr)) { error = 'Jede Szene braucht eine Nummer (ganze Zahl ab 0).'; return false; }
+      if (scenes.hasOwnProperty(nr)) { error = 'Szene ' + nr + ' kommt doppelt vor.'; return false; }
+      if (isEmpty(mapping)) { error = 'Szene ' + nr + ' hat keine Zuordnung. Mindestens ein ausgewähltes Gerät eintragen oder die Zeile entfernen.'; return false; }
+      scenes[nr] = mapping;
+    });
+    if (error) { notify(error, 'danger', msg); return; }
+
+    var btn = box.find('.wled-ed-save').prop('disabled', true);
+    notify('Speichere …', 'info', msg);
+    api('save_item_scenes',
+      { path: path, offset: box.find('.wled-ed-offset').val(), scenes: JSON.stringify(scenes), devices: JSON.stringify(selected) },
+      function (res) { msg.empty(); reloadSoon(res, 'Zuordnungen gespeichert', msg); },
+      msg,
+      function () { btn.prop('disabled', false); }
+    );
+  }
+
+  function startRename(btn) {
+    var old = $(btn).data('device');
+    var cell = $(btn).closest('tr').find('td').first();
+    if (cell.find('input').length) { return; }
+    var restore = function () { cell.empty().append($('<strong>').text(old)); };
+    var input = $('<input type="text" class="form-control form-control-sm d-inline-block" maxlength="32" style="width:9rem">').val(old);
+    var ok = $('<button type="button" class="btn btn-sm btn-success ml-1">').text('OK').on('click', function () {
+      var neu = trimText(input.val());
+      if (!neu || neu === old) { restore(); return; }
+      api('rename_device', { old: old, 'new': neu }, function (res) { reloadSoon(res, 'Umbenannt'); });
+    });
+    input.on('keydown', function (e) {
+      if (e.key === 'Enter' || e.which === 13) { ok.trigger('click'); }
+      if (e.key === 'Escape' || e.which === 27) { restore(); }
+    });
+    cell.empty().append(input, ok);
+    input.trigger('focus').trigger('select');
+  }
+
+  $(function () {
+    $('.wled-edit').on('click', function () { openEditor($(this).data('path')); });
+    $('.wled-test').on('click', function () { testScene(this); });
+    $('#wled-scan').on('click', startScan);
+    $('.wled-rename').on('click', function () { startRename(this); });
+    $('.wled-remove').on('click', function () {
+      var name = $(this).data('device');
+      confirmClick(this, 'Wirklich entfernen?', function () {
+        api('remove_device', { name: name }, function (res) { reloadSoon(res, 'Gerät entfernt'); });
+      });
+    });
+    $(document).on('click', function (e) {
+      if (!$(e.target).closest('.wled-dd').length) { $('.wled-dd-panel').hide(); }
+    });
+    restoreTab();
+    poll();
+  });
+</script>
+{% endblock pluginscripts %}
+
+{% block headtable %}
+<table class="table table-striped table-hover pluginstyle">
+  <tbody>
+    <tr>
+      <td class="py-1"><strong>WLED-Geräte</strong></td>
+      <td class="py-1">{{ devices|length }}</td>
+      <td class="py-1" width="50px"></td>
+      <td class="py-1"><strong>Szenen-Items</strong></td>
+      <td class="py-1">{{ assignments|length }}</td>
+      <td class="py-1" width="50px"></td>
+      <td class="py-1"><strong>Sendeverzögerung / Startverzögerung</strong></td>
+      <td class="py-1">{{ p._send_delay }} s / {{ p._start_delay }} s</td>
+      <td class="py-1" width="50px"></td>
+    </tr>
+    <tr>
+      <td class="py-1"><strong>Versuche pro Gerät</strong></td>
+      <td class="py-1">{{ p._retries }}</td>
+      <td class="py-1"></td>
+      <td class="py-1"><strong>Pause zwischen Versuchen</strong></td>
+      <td class="py-1">{{ p._retry_pause }} s</td>
+      <td class="py-1"></td>
+      <td class="py-1"><strong>Timeout</strong></td>
+      <td class="py-1">{{ p._timeout }} s</td>
+      <td class="py-1"></td>
+    </tr>
+    <tr>
+      <td class="py-1"><strong>Zustandsprüfung</strong></td>
+      <td class="py-1">{% if p._verify_delay > 0 %}nach {{ p._verify_delay }} s, bis zu {{ p._verify_retries }}× erneut senden{% else %}aus{% endif %}</td>
+      <td class="py-1"></td>
+      <td class="py-1"></td><td class="py-1"></td><td class="py-1"></td>
+      <td class="py-1"></td><td class="py-1"></td><td class="py-1"></td>
+    </tr>
+  </tbody>
+</table>
+{% endblock headtable %}
+
+{% set tabcount = 2 %}
+{% set tab1title = "WLED-Geräte" %}
+{% set tab2title = "Zuordnungen" %}
+
+{% block bodytab1 %}
+<div class="wled-msg wled-msg-area"></div>
+<div class="table-responsive">
+  <table class="table table-striped table-hover pluginstyle">
+    <thead>
+      <tr class="shng_heading">
+        <th>Name</th>
+        <th>IP-Adresse</th>
+        <th>Verbindung</th>
+        <th>Licht</th>
+        <th>Aktives Preset</th>
+        <th>Gerätename</th>
+        <th>Version</th>
+        <th>Quelle</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in device_list %}
+      <tr class="wled-device-row" data-device="{{ d.name }}">
+        <td class="py-1"><strong>{{ d.name }}</strong></td>
+        <td class="py-1"><a href="http://{{ d.ip }}/" target="_blank" rel="noopener">{{ d.ip }}</a></td>
+        <td class="py-1"><span class="badge wled-online wled-badge-off">…</span></td>
+        <td class="py-1"><span class="badge wled-power wled-badge-off">–</span></td>
+        <td class="py-1 wled-active">–</td>
+        <td class="py-1 wled-devname"></td>
+        <td class="py-1 wled-version"></td>
+        <td class="py-1">{% if d.source == 'yaml' %}<span class="badge badge-secondary">plugin.yaml</span>{% else %}<span class="badge badge-info">Webinterface</span>{% endif %}</td>
+        <td class="py-1 text-right text-nowrap">
+          {% if d.source == 'webif' %}
+          <button type="button" class="btn btn-sm btn-outline-secondary wled-rename" data-device="{{ d.name }}">Umbenennen</button>
+          <button type="button" class="btn btn-sm btn-outline-danger wled-remove" data-device="{{ d.name }}">Entfernen</button>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr>
+        <td class="py-1" colspan="9">Noch keine Geräte. Unten im Netzwerk suchen oder im Parameter <code>devices</code> der <code>plugin.yaml</code> eintragen.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="text-muted small">Der Status wird alle 5 Sekunden direkt von den Geräten abgefragt. Preset-Namen stammen aus der <code>presets.json</code> des jeweiligen WLED. Geräte aus der <code>plugin.yaml</code> lassen sich nur dort ändern.</p>
+
+{% if unknown_devices %}
+<div class="alert alert-warning py-2">
+  Diese Gerätenamen werden in Items verwendet, sind aber nicht konfiguriert:
+  {% for n in unknown_devices %}<code>{{ n }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
+  Beim Auslösen werden sie übersprungen. Ein gefundenes Gerät mit genau diesem Namen hinzufügen behebt das.
+</div>
+{% endif %}
+
+<h5 class="mt-4">Geräte im Netzwerk suchen</h5>
+<p class="text-muted small mb-2">Durchsucht das Netz nach WLED-Geräten (ca. 5 bis 10 Sekunden). Beim Hinzufügen vergibst du den Namen, mit dem das Gerät in den Item-Attributen angesprochen wird.</p>
+<button type="button" id="wled-scan" class="btn btn-primary btn-sm mb-2">Netzwerk durchsuchen</button>
+<span id="wled-scan-info" class="ml-2 text-muted small"></span>
+<div class="table-responsive">
+  <table class="table table-striped table-hover pluginstyle" id="wled-scan-table" style="display:none">
+    <thead>
+      <tr class="shng_heading">
+        <th>IP-Adresse</th>
+        <th>Name im WLED</th>
+        <th>Version</th>
+        <th>MAC</th>
+        <th>Name im Plugin</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<h5 class="mt-4">Gespeicherte Daten</h5>
+<p class="text-muted small mb-2">Im Webinterface angelegte Geräte und geänderte Zuordnungen liegen in diesen Dateien und bleiben nach einem Neustart erhalten.</p>
+<div class="table-responsive">
+  <table class="table table-striped table-hover pluginstyle">
+    <thead>
+      <tr class="shng_heading"><th>Daten</th><th>Datei</th><th>Größe</th><th>Inhalt</th></tr>
+    </thead>
+    <tbody>
+      {% for s in storage %}
+      <tr>
+        <td class="py-1">{{ s.label }}</td>
+        <td class="py-1"><code>{{ s.path }}</code></td>
+        <td class="py-1">{% if s.exists %}{{ s.size }} Bytes{% else %}<span class="text-muted">noch nicht angelegt</span>{% endif %}</td>
+        <td class="py-1">{{ s.entries }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock bodytab1 %}
+
+{% block bodytab2 %}
+<div class="wled-msg wled-msg-area"></div>
+{% if not assignments %}
+<p>Noch keine Items mit dem Attribut <code>wled_scenes</code> oder <code>wled_scene_item</code> gefunden.</p>
+{% endif %}
+
+{% for item in assignments %}
+<div class="mb-4">
+  <h5 class="mb-0">
+    <span class="wled-item-title">{{ item.path }}</span>
+    {% if item.source == 'webif' %}<span class="badge badge-info align-middle" title="Zuordnungen wurden im Webinterface geändert und gelten vor der Item-Datei">Webinterface</span>
+    {% else %}<span class="badge badge-secondary align-middle" title="Zuordnungen stammen aus der Item-Datei">Item-Datei</span>{% endif %}
+    <button type="button" class="btn btn-sm btn-outline-primary ml-2 wled-edit" data-path="{{ item.path }}">Bearbeiten</button>
+  </h5>
+  <div class="text-muted small mb-1">
+    Offset {{ item.offset }}
+    · <span class="wled-item-info" data-path="{{ item.path }}">
+        {% set st = item_states.get(item.path) %}
+        {% if st %}Wert: {{ st.value }}{% endif %}
+      </span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-striped table-hover pluginstyle wled-matrix">
+      <thead>
+        <tr class="shng_heading">
+          <th>Szene</th>
+          <th>Item-Wert</th>
+          {% for name in item.devices %}
+          <th>{{ name }}{% if name in unknown_devices %} <span class="badge badge-warning" title="Gerät ist nicht konfiguriert">?</span>{% endif %}</th>
+          {% endfor %}
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for sc in item.scenes %}
+        <tr>
+          <td class="py-1"><strong>{{ sc.scene }}</strong></td>
+          <td class="py-1">{{ sc.item_value }}</td>
+          {% for name in item.devices %}
+            {% set ns = namespace(preset=None) %}
+            {% for d in sc.devices %}{% if d.device == name %}{% set ns.preset = d.preset %}{% endif %}{% endfor %}
+            {% if ns.preset is none %}
+              <td class="py-1 wled-muted">–</td>
+            {% elif ns.preset == 'aus' %}
+              <td class="py-1"><span class="badge wled-badge-off">aus</span></td>
+            {% else %}
+              <td class="py-1 wled-cell" data-device="{{ name }}" data-preset="{{ ns.preset }}">
+                Preset {{ ns.preset }}<span class="wled-preset-name"></span>
+              </td>
+            {% endif %}
+          {% endfor %}
+          <td class="py-1 text-right">
+            <button type="button" class="btn btn-sm btn-outline-secondary wled-test"
+                    data-path="{{ item.path }}" data-scene="{{ sc.scene }}">Auslösen</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="wled-editor" style="display:none" data-path="{{ item.path }}" data-source="{{ item.source }}"
+       data-config='{{ item.config|tojson }}' data-devices='{{ item.candidates|tojson }}' data-configured='{{ devices.keys()|list|tojson }}' data-device-count="{{ devices|length }}"></div>
+</div>
+{% endfor %}
+<p class="text-muted small mb-0">Grün hinterlegt ist das Preset, das auf dem Gerät gerade aktiv ist. „Auslösen" schaltet die Szene wie das Item selbst, inklusive Startverzögerung. Mit „Bearbeiten" änderst du Szenen, Presets und Offset. Die Änderungen gelten sofort, ein Neustart ist nicht nötig, und sie haben Vorrang vor den Werten der Item-Datei.</p>
+{% endblock bodytab2 %}
